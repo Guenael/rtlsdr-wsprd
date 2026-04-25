@@ -2,6 +2,17 @@ CC ?= clang
 CFLAGS = -O3 -std=gnu17 -Wall -Wextra -Wno-unused-parameter -MMD
 LIBS = -lusb-1.0 -lrtlsdr -lpthread -lfftw3f -lcurl -lm
 
+# Homebrew support (macOS)
+HOMEBREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+ifneq ($(HOMEBREW_PREFIX),)
+	CFLAGS += -I$(HOMEBREW_PREFIX)/include
+	LDFLAGS += -L$(HOMEBREW_PREFIX)/lib
+	# Bake the rpath so the binary finds librtlsdr without DYLD tricks.
+	# /usr/local/lib covers the user's existing install; homebrew prefix covers
+	# Apple Silicon (/opt/homebrew/lib) or Intel (/usr/local/lib).
+	LDFLAGS += -Wl,-rpath,/usr/local/lib -Wl,-rpath,$(HOMEBREW_PREFIX)/lib
+endif
+
 # Note
 #   gcc is a bit faster that clang on this app
 #   for dbg: -fsanitize=address
@@ -30,9 +41,12 @@ DEPS = $(OBJS:.o=.d) $(TEST_OBJS:.o=.d)
 
 TARGETS = rtlsdr_wsprd
 
-.PHONY: all clean install test
+.PHONY: all debug clean install test
 
 all: $(TARGETS)
+
+debug: CFLAGS += -O0 -g -DLOG_LEVEL=0
+debug: $(TARGETS)
 
 %.o: %.c
 	${CC} ${CFLAGS} $(EXTRA_OPTS) -c $< -o $@
@@ -50,7 +64,7 @@ test: all tests/test_wsprd
 -include $(DEPS)
 
 clean:
-	rm -f *.o wsprd/*.o tests/*.o *.d wsprd/*.d tests/*.d $(TARGETS) tests/test_wsprd fftw_wisdom.dat hashtable.txt selftest.iq
+	rm -f *.o wsprd/*.o tests/*.o *.d wsprd/*.d tests/*.d $(TARGETS) tests/test_wsprd fftw_wisdom.dat hashtable.txt selftest.cf32
 
 install:
 	install rtlsdr_wsprd /usr/local/bin/rtlsdr_wsprd

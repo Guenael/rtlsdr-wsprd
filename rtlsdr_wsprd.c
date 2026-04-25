@@ -43,17 +43,15 @@
 #define FIR_TAPS            32
 
 
-/* Debugging logs */
-#define LOG_DEBUG   0
-#define LOG_INFO    1
-#define LOG_WARN    2
-#define LOG_ERROR   3
-#define LOG_LEVEL   LOG_ERROR
-#define LOG(level, ...)  if (level >= LOG_LEVEL) fprintf(stderr, __VA_ARGS__)
-
-
 #define safe_cond_signal(n, m) pthread_mutex_lock(m); pthread_cond_signal(n); pthread_mutex_unlock(m)
 #define safe_cond_wait(n, m) pthread_mutex_lock(m); pthread_cond_wait(n, m); pthread_mutex_unlock(m)
+
+
+/* Forward declarations (kept static to this TU) */
+static void rtlsdr_callback(unsigned char *samples, uint32_t samples_count, void *ctx);
+static void sigint_callback_handler(int signum);
+static void *rtlsdr_rx(void *arg);
+static void *decoder(void *arg);
 
 
 /* Thread for decoding */
@@ -105,9 +103,18 @@ struct receiver_options {
     bool     noreport;
     bool     selftest;
     bool     writefile;
+    bool     writerawfile;
     bool     readfile;
     char     *filename;
+    char     *rawfilename;
 };
+
+
+/* Raw pre-downsampling capture state (shared: written by rtlsdr thread,
+   rotated by main thread). */
+static FILE *rawFP = NULL;
+static volatile bool rawRotateRequested = false;
+static uint64_t rawSamplesWritten = 0;  /* IQ pairs written in current file */
 
 
 /* states & options are shared with other external objects */
@@ -124,6 +131,70 @@ const char wsprnet_app_version[]  = "rtlsdr-056";  // 10 chars max.!
 
 /* Callback for each buffer received */
 static void rtlsdr_callback(unsigned char *samples, uint32_t samples_count, void *ctx) {
+    /* Raw pre-downsampling capture: write the original unsigned 8-bit IQ
+       samples (RTL-SDR native "cu8" format) straight to disk, before the
+       in-place fs/4 mixer below mutates `samples`. cu8 is the wire format
+       the dongle produces; dumping it as-is is 4x smaller than cf32 and
+       is directly readable by rtl_* tools and inspectrum. */
+    if (rx_options.writerawfile) {
+        if (rawRotateRequested || rawFP == NULL) {
+            if (rawFP) {
+                LOG(LOG_DEBUG, "raw capture -- closing file after %llu IQ pairs (%.2f s @ %u sps)\n",
+                    (unsigned long long)rawSamplesWritten,
+                    (double)rawSamplesWritten / SAMPLING_RATE, SAMPLING_RATE);
+                fclose(rawFP);
+                rawFP = NULL;
+            }
+            rawRotateRequested = false;
+            rawSamplesWritten = 0;
+
+            char rawname[64];
+            time_t rawtime;
+            time(&rawtime);
+            struct tm *gtm = gmtime(&rawtime);
+            snprintf(rawname, sizeof(rawname) - 1,
+                     "%.8s_%04d-%02d-%02d_%02d-%02d-%02d.raw.cu8",
+                     rx_options.rawfilename,
+                     gtm->tm_year + 1900, gtm->tm_mon + 1, gtm->tm_mday,
+                     gtm->tm_hour, gtm->tm_min, gtm->tm_sec);
+            rawFP = fopen(rawname, "wb");
+            if (!rawFP) {
+                fprintf(stderr, "raw capture -- cannot open %s\n", rawname);
+                rx_options.writerawfile = false;
+            } else {
+                /* Passband info: the tuner LO is set to realfreq + FS4_RATE + 1500,
+                   so DC of the raw stream = realfreq + FS4_RATE + 1500 Hz, and it
+                   spans +/- SAMPLING_RATE/2 around that. */
+                uint32_t lo_hz  = rx_options.realfreq + FS4_RATE + 1500;
+                double   lo_mhz = lo_hz / 1e6;
+                double   span   = SAMPLING_RATE / 1e6;
+                fprintf(stderr,
+                        "raw capture -- opened %s\n"
+                        "                LO (DC) = %.6f MHz  (dial %u Hz + %d Hz offset)\n"
+                        "                sample rate = %u sps (interleaved cu8, unsigned 8-bit)\n"
+                        "                passband = [%.6f .. %.6f] MHz (span %.3f MHz)\n"
+                        "                WSPR window = [%.6f .. %.6f] MHz (dial+1400..+1600 Hz)\n",
+                        rawname, lo_mhz, rx_options.dialfreq,
+                        (int)(lo_hz - rx_options.dialfreq),
+                        SAMPLING_RATE,
+                        lo_mhz - span/2.0, lo_mhz + span/2.0, span,
+                        (rx_options.dialfreq + 1400) / 1e6,
+                        (rx_options.dialfreq + 1600) / 1e6);
+            }
+        }
+        if (rawFP) {
+            size_t nw = fwrite(samples, sizeof(unsigned char), samples_count, rawFP);
+            if (nw != samples_count) {
+                fprintf(stderr, "raw capture -- short write, disabling\n");
+                fclose(rawFP);
+                rawFP = NULL;
+                rx_options.writerawfile = false;
+            } else {
+                rawSamplesWritten += samples_count / 2;
+            }
+        }
+    }
+
     int8_t *sigIn = (int8_t *)samples;
 
     /* CIC buffers/vars */
@@ -168,7 +239,7 @@ static void rtlsdr_callback(unsigned char *samples, uint32_t samples_count, void
        (Keep the upper band, IQ inverted on RTL devices)
     */
     int8_t tmp;
-    for (uint32_t i = 0; i < samples_count; i += 8) {
+    for (uint32_t i = 0; i + 7 < samples_count; i += 8) {
         sigIn[i  ] ^=  0x80;  // Unsigned to signed conversion using
         sigIn[i+1] ^=  0x80;  //   XOR as a binary mask to flip the first bit
         tmp         =  (sigIn[i+3] ^ 0x80);
@@ -187,7 +258,7 @@ static void rtlsdr_callback(unsigned char *samples, uint32_t samples_count, void
              * Understanding cascaded integrator-comb filters
                https://www.embedded.com/design/configurable-systems/4006446/Understanding-cascaded-integrator-comb-filters
     */
-    for (int32_t i = 0; i < samples_count / 2; i++) {
+    for (uint32_t i = 0; i < samples_count / 2; i++) {
         /* Integrator stages (N=2) */
         Ix1 += (int32_t)sigIn[i * 2];
         Qx1 += (int32_t)sigIn[i * 2 + 1];
@@ -349,6 +420,7 @@ void initrx_options() {
     rx_options.device         = 0;
     rx_options.selftest       = false;
     rx_options.writefile      = false;
+    rx_options.writerawfile   = false;
     rx_options.readfile       = false;
     rx_options.noreport       = false;
 }
@@ -482,7 +554,7 @@ void saveSample(float *iSamples, float *qSamples) {
         time(&rawtime);
         struct tm *gtm = gmtime(&rawtime);
 
-        snprintf(filename, sizeof(filename) - 1, "%.8s_%04d-%02d-%02d_%02d-%02d-%02d.iq",
+        snprintf(filename, sizeof(filename) - 1, "%.8s_%04d-%02d-%02d_%02d-%02d-%02d.cf32",
                  rx_options.filename,
                  gtm->tm_year + 1900,
                  gtm->tm_mon + 1,
@@ -553,23 +625,34 @@ int32_t parse_u64(char *s, uint64_t *const value) {
 
 
 int32_t readRawIQfile(float *iSamples, float *qSamples, const char *filename) {
-    float filebuffer[2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE];
-    FILE *fd = fopen(filename, "rb");
-
-    if (fd == NULL) {
-        fprintf(stderr, "Cannot open data file...\n");
+    float *filebuffer = malloc(sizeof(float) * 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE);
+    if (!filebuffer) {
+        fprintf(stderr, "Cannot allocate memory for IQ buffer\n");
         return 0;
     }
 
-    /* Read the IQ file */
+    FILE *fd = fopen(filename, "rb");
+    if (fd == NULL) {
+        fprintf(stderr, "Cannot open data file...\n");
+        free(filebuffer);
+        return 0;
+    }
+
+    /* Read cf32 (complex float32) interleaved IQ file — compatible with
+       inspectrum, GNU Radio, and other SDR tools expecting this format. */
     int32_t nread = fread(filebuffer, sizeof(float), 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE, fd);
     int32_t recsize = nread / 2;
+    fclose(fd);
+    LOG(LOG_DEBUG, "readRawIQfile('%s'): read %d floats -> %d IQ pairs (expected %d pairs = %d s @ %d sps)\n",
+        filename, nread, recsize,
+        SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE, SIGNAL_LENGHT, SIGNAL_SAMPLE_RATE);
 
     /* Convert the interleaved buffer into 2 buffers */
     for (int32_t i = 0; i < recsize; i++) {
         iSamples[i] =  filebuffer[2 * i];
         qSamples[i] = -filebuffer[2 * i + 1];  // neg, convention used by wsprsim
     }
+    free(filebuffer);
 
     /* Normalize the sample @-3dB */
     float maxSig = 1e-24f;
@@ -582,22 +665,30 @@ int32_t readRawIQfile(float *iSamples, float *qSamples, const char *filename) {
         if (absQ > maxSig)
             maxSig = absQ;
     }
+    float preNormMax = maxSig;
     maxSig = 0.5 / maxSig;
-    for (int i = 0; i <recsize; i++) {
+    for (int i = 0; i < recsize; i++) {
         iSamples[i] *= maxSig;
         qSamples[i] *= maxSig;
     }
+    LOG(LOG_DEBUG, "readRawIQfile: pre-norm max|I|,|Q|=%.3g  scale=%.3g  post-norm peak=0.5\n",
+        preNormMax, maxSig);
 
     return recsize;
 }
 
 
 int32_t writeRawIQfile(float *iSamples, float *qSamples, const char *filename) {
-    float filebuffer[2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE];
+    float *filebuffer = malloc(sizeof(float) * 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE);
+    if (!filebuffer) {
+        fprintf(stderr, "Cannot allocate memory for IQ buffer\n");
+        return 0;
+    }
 
     FILE *fd = fopen(filename, "wb");
     if (fd == NULL) {
         fprintf(stderr, "Cannot open data file...\n");
+        free(filebuffer);
         return 0;
     }
 
@@ -607,8 +698,10 @@ int32_t writeRawIQfile(float *iSamples, float *qSamples, const char *filename) {
     }
 
     int32_t nwrite = fwrite(filebuffer, sizeof(float), 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE, fd);
+    free(filebuffer);
     if (nwrite != 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE) {
         fprintf(stderr, "Cannot write all the data!\n");
+        fclose(fd);
         return 0;
     }
 
@@ -618,7 +711,12 @@ int32_t writeRawIQfile(float *iSamples, float *qSamples, const char *filename) {
 
 
 int32_t readC2file(float *iSamples, float *qSamples, const char *filename) {
-    float filebuffer[2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE];
+    float *filebuffer = malloc(sizeof(float) * 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE);
+    if (!filebuffer) {
+        fprintf(stderr, "Cannot allocate memory for IQ buffer\n");
+        return 0;
+    }
+
     FILE *fd = fopen(filename, "rb");
     int32_t nread;
     double frequency;
@@ -627,6 +725,7 @@ int32_t readC2file(float *iSamples, float *qSamples, const char *filename) {
 
     if (fd == NULL) {
         fprintf(stderr, "Cannot open data file...\n");
+        free(filebuffer);
         return 0;
     }
 
@@ -639,12 +738,14 @@ int32_t readC2file(float *iSamples, float *qSamples, const char *filename) {
     /* Read the IQ file */
     nread = fread(filebuffer, sizeof(float), 2 * SIGNAL_LENGHT * SIGNAL_SAMPLE_RATE, fd);
     int32_t recsize = nread / 2;
+    fclose(fd);
 
     /* Convert the interleaved buffer into 2 buffers */
     for (int32_t i = 0; i < recsize; i++) {
         iSamples[i] =  filebuffer[2 * i];
         qSamples[i] = -filebuffer[2 * i + 1];  // neg, convention used by wsprsim
     }
+    free(filebuffer);
 
     /* Normalize the sample @-3dB */
     float maxSig = 1e-24f;
@@ -658,7 +759,7 @@ int32_t readC2file(float *iSamples, float *qSamples, const char *filename) {
             maxSig = absQ;
     }
     maxSig = 0.5 / maxSig;
-    for (int i = 0; i <recsize; i++) {
+    for (int i = 0; i < recsize; i++) {
         iSamples[i] *= maxSig;
         qSamples[i] *= maxSig;
     }
@@ -673,12 +774,14 @@ void decodeRecordedFile(const char *filename) {
     static uint32_t samples_len;
     int32_t n_results = 0;
 
-    if (strcmp(&filename[strlen(filename)-3], ".iq") == 0) {
+    size_t fnlen = strlen(filename);
+    if ((fnlen >= 3 && strcmp(&filename[fnlen-3], ".iq") == 0) ||
+        (fnlen >= 5 && strcmp(&filename[fnlen-5], ".cf32") == 0)) {
         samples_len = readRawIQfile(iSamples, qSamples, filename);
-    } else if (strcmp(&filename[strlen(filename)-3], ".c2") == 0) {
+    } else if (fnlen >= 3 && strcmp(&filename[fnlen-3], ".c2") == 0) {
         samples_len = readC2file(iSamples, qSamples, filename);
     } else {
-        fprintf(stderr, "Not a valid extension!! (only .iq & .c2 files)\n");
+        fprintf(stderr, "Not a valid extension!! (only .iq, .cf32 & .c2 files)\n");
         return;
     }
 
@@ -689,7 +792,7 @@ void decodeRecordedFile(const char *filename) {
         wspr_decode(iSamples, qSamples, samples_len, dec_options, dec_results, &n_results);
 
         printf("        SNR      DT        Freq Dr    Call    Loc Pwr\n");
-        for (uint32_t i = 0; i < n_results; i++) {
+        for (int32_t i = 0; i < n_results; i++) {
             printf("Spot : %6.2f %6.2f %10.6f %2d %7s %6s %2s\n",
                    dec_results[i].snr,
                    dec_results[i].dt,
@@ -760,13 +863,13 @@ int32_t decoderSelfTest() {
     }
 
     /* Save the test sample */
-    writeRawIQfile(iSamples, qSamples, "selftest.iq");
+    writeRawIQfile(iSamples, qSamples, "selftest.cf32");
 
     /* Search & decode the signal */
     wspr_decode(iSamples, qSamples, samples_len, dec_options, dec_results, &n_results);
 
     printf("        SNR      DT        Freq Dr    Call    Loc Pwr\n");
-    for (uint32_t i = 0; i < n_results; i++) {
+    for (int32_t i = 0; i < n_results; i++) {
         printf("Spot(%i) %6.2f %6.2f %10.6f %2d %7s %6s %2s\n",
                i,
                dec_results[i].snr,
@@ -814,9 +917,11 @@ void usage(FILE *stream, int32_t status) {
             "\t-x do not report any spots on web clusters (WSPRnet, PSKreporter...)\n"
             "Debugging options:\n"
             "\t-t decoder self-test (generate a signal & decode), no parameter\n"
-            "\t-w write received signal and exit [filename prefix]\n"
-            "\t-r read signal with .iq or .c2 format, decode and exit [filename]\n"
-            "\t   (raw format: 375sps, float 32 bits, 2 channels)\n"
+            "\t-w write decimated signal (375 sps cf32) after each frame [filename prefix]\n"
+            "\t-W also write raw pre-downsampling capture (2.4 Msps cu8) [filename prefix]\n"
+            "\t   (one file per 2-min frame; ~576 MB/file, native RTL format)\n"
+            "\t-r read signal with .cf32, .iq or .c2 format, decode and exit [filename]\n"
+            "\t   (-w/-r raw format: 375sps, float 32 bits, 2 channels interleaved)\n"
             "Other options:\n"
             "\t--help show list of options\n"
             "\t--version show version of program\n"
@@ -827,8 +932,13 @@ void usage(FILE *stream, int32_t status) {
 
 
 int main(int argc, char **argv) {
-    uint32_t opt;
-    char    *short_options = "f:c:l:g:ao:p:u:d:n:i:tw:r:HQSx";
+    /* Must be called once on the main thread before any background thread
+       calls curl_easy_init(); otherwise macOS SSL/DNS init is not thread-safe
+       and causes random Bus Errors. */
+    curl_global_init(CURL_GLOBAL_ALL);
+
+    int opt;
+    char    *short_options = "f:c:l:g:ao:p:u:d:n:i:tw:W:r:HQSx";
     int32_t  option_index = 0;
     struct option long_options[] = {
         {"help",    no_argument, 0, 0 },
@@ -978,6 +1088,10 @@ int main(int argc, char **argv) {
                 rx_options.writefile = true;
                 rx_options.filename = optarg;
                 break;
+            case 'W':  // Also write raw pre-downsampling cu8 capture
+                rx_options.writerawfile = true;
+                rx_options.rawfilename = optarg;
+                break;
             case 'r':  // Read a signal and decode
                 rx_options.readfile = true;
                 rx_options.filename = optarg;
@@ -1024,13 +1138,36 @@ int main(int argc, char **argv) {
     }
 
     if (rx_options.readfile == true) {
-        fprintf(stdout, "Reading IQ file: %s\n", rx_options.filename);
+        fprintf(stdout, "Reading cf32/IQ file: %s\n", rx_options.filename);
         decodeRecordedFile(rx_options.filename);
         return EXIT_SUCCESS;
     }
 
     if (rx_options.writefile == true) {
-        fprintf(stdout, "Saving IQ file planned with prefix: %.8s\n", rx_options.filename);
+        fprintf(stdout, "Saving cf32 file planned with prefix: %.8s\n", rx_options.filename);
+    }
+
+    if (rx_options.writerawfile == true) {
+        uint32_t lo_hz  = rx_options.realfreq + FS4_RATE + 1500;
+        double   span   = SAMPLING_RATE / 1e6;
+        fprintf(stdout,
+                "Saving raw pre-downsampling capture with prefix: %.8s\n"
+                "  format      : interleaved cu8 (unsigned 8-bit I,Q)\n"
+                "  sample rate : %u sps\n"
+                "  tuner LO    : %.6f MHz (= DC in capture)\n"
+                "  dial freq   : %.6f MHz (= DC - %d Hz)\n"
+                "  passband    : [%.6f .. %.6f] MHz (span %.3f MHz)\n"
+                "  WSPR window : [%.6f .. %.6f] MHz (dial+1400..+1600 Hz)\n"
+                "  file size   : ~%llu MB per 2-minute frame\n",
+                rx_options.rawfilename,
+                SAMPLING_RATE,
+                lo_hz / 1e6,
+                rx_options.dialfreq / 1e6,
+                (int)(lo_hz - rx_options.dialfreq),
+                lo_hz / 1e6 - span/2.0, lo_hz / 1e6 + span/2.0, span,
+                (rx_options.dialfreq + 1400) / 1e6,
+                (rx_options.dialfreq + 1600) / 1e6,
+                (unsigned long long)(120ULL * SAMPLING_RATE * 2ULL / (1024ULL * 1024ULL)));
     }
 
     /* If something goes wrong... */
@@ -1049,7 +1186,7 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr, "Found %d device(s):\n", rtl_count);
-    for (uint32_t i = 0; i < rtl_count; i++) {
+    for (int32_t i = 0; i < rtl_count; i++) {
         rtlsdr_get_device_usb_strings(i, rtl_vendor, rtl_product, rtl_serial);
         fprintf(stderr, "  %d:  %s, %s, SN: %s\n", i, rtl_vendor, rtl_product, rtl_serial);
     }
@@ -1150,21 +1287,27 @@ int main(int argc, char **argv) {
     printf("Wait for time sync (start in %d sec)\n\n", uwait / 1000000);
     printf("              Date   Time    SNR     DT       Freq Dr    Call    Loc Pwr\n");
 
-    /* Prepare a low priority param for the decoder thread */
-    struct sched_param param;
-    pthread_attr_init(&decState.tattr);
-    pthread_attr_setschedpolicy(&decState.tattr, SCHED_RR);
-    pthread_attr_getschedparam(&decState.tattr, &param);
-    param.sched_priority = 90;  // = sched_get_priority_min();
-    pthread_attr_setschedparam(&decState.tattr, &param);
-
     /* Create a thread and stuff for separate decoding
        Info : https://computing.llnl.gov/tutorials/pthreads/
+       Note: SCHED_RR requires root on macOS and causes pthread_create to fail
+       silently for normal users, leaving decState.thread uninitialized and
+       crashing pthread_join at exit. Use default attributes instead.
     */
     pthread_cond_init(&decState.ready_cond, NULL);
     pthread_mutex_init(&decState.ready_mutex, NULL);
     pthread_create(&dongle, NULL, rtlsdr_rx, NULL);
-    pthread_create(&decState.thread, &decState.tattr, decoder, NULL);
+
+    /* Explicitly set stack size to 8MB (macOS default is 512KB; Linux is 8MB).
+       wspr_decode() uses large heap allocations but also has significant frame
+       depth; without this the decoder thread hits the guard page immediately. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    if (pthread_create(&decState.thread, &attr, decoder, NULL) != 0) {
+        fprintf(stderr, "Failed to create decoder thread\n");
+        exit(EXIT_FAILURE);
+    }
+    pthread_attr_destroy(&attr);
 
     /* Main loop : Wait, read, decode */
     while (!rx_state.exit_flag && !(rx_options.maxloop && (rx_options.nloop >= rx_options.maxloop))) {
@@ -1180,6 +1323,9 @@ int main(int argc, char **argv) {
         /* Switch to the other buffer and trigger the decoder */
         rx_state.bufferIndex = (rx_state.bufferIndex + 1) % 2;
         rx_state.iqIndex[rx_state.bufferIndex] = 0;
+        if (rx_options.writerawfile) {
+            rawRotateRequested = true;  /* callback closes & reopens on its next entry */
+        }
         safe_cond_signal(&decState.ready_cond, &decState.ready_mutex);
         usleep(100000); /* Give a chance to the other thread to update the nloop counter */
     }
@@ -1200,6 +1346,16 @@ int main(int argc, char **argv) {
     pthread_cond_destroy(&decState.ready_cond);
     pthread_mutex_destroy(&decState.ready_mutex);
 
+    /* Close any open raw capture file (the RX thread has stopped by now). */
+    if (rawFP) {
+        LOG(LOG_DEBUG, "raw capture -- closing final file after %llu IQ pairs (%.2f s)\n",
+            (unsigned long long)rawSamplesWritten,
+            (double)rawSamplesWritten / SAMPLING_RATE);
+        fclose(rawFP);
+        rawFP = NULL;
+    }
+
+    curl_global_cleanup();
     printf("Bye!\n");
 
     return EXIT_SUCCESS;
