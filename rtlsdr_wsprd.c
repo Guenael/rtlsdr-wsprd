@@ -478,18 +478,14 @@ void saveSample(float *iSamples, float *qSamples) {
     if (rx_options.writefile == true) {
         char filename[64];
 
-        time_t rawtime;
-        time(&rawtime);
-        struct tm *gtm = gmtime(&rawtime);
-
         snprintf(filename, sizeof(filename) - 1, "%.8s_%04d-%02d-%02d_%02d-%02d-%02d.iq",
                  rx_options.filename,
-                 gtm->tm_year + 1900,
-                 gtm->tm_mon + 1,
-                 gtm->tm_mday,
-                 gtm->tm_hour,
-                 gtm->tm_min,
-                 gtm->tm_sec);
+                 rx_state.gtm->tm_year + 1900,
+                 rx_state.gtm->tm_mon + 1,
+                 rx_state.gtm->tm_mday,
+                 rx_state.gtm->tm_hour,
+                 rx_state.gtm->tm_min,
+                 rx_state.gtm->tm_sec);
 
         writeRawIQfile(iSamples, qSamples, filename);
     }
