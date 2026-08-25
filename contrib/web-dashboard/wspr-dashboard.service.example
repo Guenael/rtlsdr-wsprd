@@ -1,0 +1,16 @@
+[Unit]
+Description=WSPR Dashboard (web UI for rtlsdr-wsprd)
+After=network-online.target wsprd.service
+Wants=network-online.target
+
+[Service]
+# Edit these values for your station, and the systemd unit name your
+# rtlsdr_wsprd instance runs under (see the sample wsprd.service in the
+# main README) if it isn't "wsprd".
+ExecStart=/usr/bin/python3 /opt/rtlsdr-wsprd/contrib/web-dashboard/wspr_dashboard.py --call YOURCALL --grid AB12cd --unit wsprd
+Restart=always
+RestartSec=5
+User=pi
+
+[Install]
+WantedBy=multi-user.target
