@@ -1,0 +1,35 @@
+# Example crontab for rotating rtlsdr_wsprd through multiple WSPR bands
+# on a schedule. Install with: sudo crontab -e   (then paste, edit paths)
+#
+# Assumes set-wspr-band.sh has been installed somewhere on PATH, e.g.
+# /usr/local/bin/set-wspr-band.sh -- adjust the path below if not.
+#
+# All times are UTC. WSPR convention (and the rtlsdr_wsprd time-alignment
+# requirement) is UTC, so CRON_TZ=UTC avoids surprises from the system's
+# local timezone/DST.
+#
+# This is only an example schedule (rough day/night HF pattern). Adjust
+# the hours to match when bands are actually open from your location.
+
+CRON_TZ=UTC
+
+# 20m - daytime peak
+0 12 * * * /usr/local/bin/set-wspr-band.sh 20m
+
+# 30m - afternoon transition
+0 16 * * * /usr/local/bin/set-wspr-band.sh 30m
+
+# 40m - evening
+0 19 * * * /usr/local/bin/set-wspr-band.sh 40m
+
+# 80m - night
+0 22 * * * /usr/local/bin/set-wspr-band.sh 80m
+
+# 160m - late night / pre-dawn
+0 2 * * * /usr/local/bin/set-wspr-band.sh 160m
+
+# 80m again - early morning
+0 7 * * * /usr/local/bin/set-wspr-band.sh 80m
+
+# 30m - morning transition back toward 20m
+0 10 * * * /usr/local/bin/set-wspr-band.sh 30m

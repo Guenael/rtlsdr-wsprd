@@ -1,0 +1,23 @@
+[Unit]
+Description=WSPR RTL-SDR receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/wspr-band.conf
+# Edit callsign (-c), grid (-l), and gain (-g) for your station.
+#
+# stdbuf -oL forces line-buffered stdout. Without it, rtlsdr_wsprd's spot
+# output (printed via printf to stdout, unlike its status/error messages
+# which go to stderr) sits in a fully-buffered pipe when not attached to a
+# TTY -- as is the case here under systemd -- so `journalctl -u wsprd -f`
+# and the web-dashboard tool can lag well behind real decode activity
+# until the buffer fills or the process exits. stdbuf works around this
+# without needing any change to rtlsdr_wsprd itself.
+ExecStart=/usr/bin/stdbuf -oL /usr/local/bin/rtlsdr_wsprd -f ${BAND_FREQ} -c YOURCALL -l AB12cd -g 0
+Restart=always
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
